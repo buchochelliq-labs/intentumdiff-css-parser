@@ -193,6 +193,13 @@ fn label_for(node: &CstNode) -> String {
     node.node_type.clone()
 }
 
+/// Take the comments out of the tree, so that none is part of the name of a rule or of the file.
+/// Those in a declaration stay: a script can read the text of a custom property.
+fn drop_comments(node: &mut CstNode) {
+    node.children.retain(|child| !matches!(child.node_type.as_str(), "comment"));
+    node.children.iter_mut().filter(|child| child.node_type != "declaration").for_each(drop_comments);
+}
+
 /// Produce a compact text representation of a selectors node.
 fn selector_text(node: &CstNode) -> String {
     if node.is_leaf() {
@@ -320,7 +327,9 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     if depth > MAX_TREE_DEPTH {
         return Err(format!("Css syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
     }
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+    let mut root = node_to_cst(tree.root_node(), source.as_bytes());
+    drop_comments(&mut root);
+    Ok(root)
 }
 
 fn process_impl(source: &str) -> String {
@@ -496,5 +505,29 @@ mod depth_limit_tests {
     fn json_depth_skips_strings() {
         assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
         assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
+    }
+
+    #[test]
+    fn a_comment_is_no_part_of_a_name() {
+        let tree = |source: &str| {
+            let mut tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            fn without_places(node: &mut serde_json::Value) {
+                node.as_object_mut().unwrap().remove("position");
+                node["children"].as_array_mut().unwrap().iter_mut().for_each(without_places);
+            }
+            without_places(&mut tree);
+            tree
+        };
+        let source = "@import url(\"a.css\");\na,\nb {\n  c: d;\n}\n";
+        for commented in [
+            source.replace("a,\n", "a,\n/* n */\n"),
+            source.replace("a,\n", "/* n */\na,\n"),
+            source.replace("  c", "  /* n */\n  c"),
+            format!("{source}/* n */\n"),
+        ] {
+            assert_eq!(tree(source), tree(&commented), "{commented}");
+        }
+        assert_ne!(tree(source), tree(&source.replace("b {", "e {")));
+        assert!(!tree("/* n */\n").to_string().contains("/* n */"));
     }
 }
